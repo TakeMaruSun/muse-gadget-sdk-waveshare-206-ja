@@ -6,6 +6,8 @@
 自作スマートウォッチ（Waveshare ESP32-S3-Touch-AMOLED-2.06）で Muse Gadget SDK を動かすために加えた変更の一式です。
 SDK 全体ではなく、元の SDK に当てる差分と、足すファイル・道具だけを置いています。
 
+- 記事：[ESP32-S3-Touch-AMOLED-2.06 に Meta の Muse Gadget SDK を入れ、日本語と動くアバターを出した](https://zenn.dev/maruhana/articles/smartwatch-muse-gadget-sdk)（Zenn）
+
 - 元の SDK：[facebookincubator/muse-gadget-sdk](https://github.com/facebookincubator/muse-gadget-sdk) の commit `be0773a`（Apache License 2.0）
 - Meta とは関係のない、個人の改変です
 - 手を入れたファイルは、元の著作権表示とライセンス表示を残しています。変えた行には `local:` / `local patch` の印があります
