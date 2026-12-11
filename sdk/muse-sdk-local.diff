@@ -1,0 +1,532 @@
+diff --git a/esp32/components/muse/CMakeLists.txt b/esp32/components/muse/CMakeLists.txt
+index 797af12..521cbfb 100644
+--- a/esp32/components/muse/CMakeLists.txt
++++ b/esp32/components/muse/CMakeLists.txt
+@@ -87,7 +87,7 @@ if(CONFIG_MUSE_ENABLED)
+         list(APPEND srcs "muse_review.c")
+     endif()
+     if(CONFIG_MUSE_LATEST_REPLY)
+-        list(APPEND srcs "muse_latest_reply.c")
++        list(APPEND srcs "muse_latest_reply.c" "muse_sd_history.c")   # sd_history: local patch
+     endif()
+     if(CONFIG_MUSE_UI_FREEINK)
+         # E-paper: FreeInk draws the face, Settings and the keyboard.
+diff --git a/esp32/components/muse/Kconfig b/esp32/components/muse/Kconfig
+index b184b7e..238ded3 100644
+--- a/esp32/components/muse/Kconfig
++++ b/esp32/components/muse/Kconfig
+@@ -92,7 +92,7 @@ menu "Muse"
+ 
+     config MUSE_LATEST_REPLY
+         bool "Latest reply screen"
+-        depends on MUSE_BOARD_WAVESHARE_S3_175C && SPIRAM && MUSE_HATCH
++        depends on (MUSE_BOARD_WAVESHARE_S3_175C || MUSE_BOARD_WAVESHARE_S3_206) && SPIRAM && MUSE_HATCH  # 2.06: local patch
+         default y
+         help
+             Swipe right from Main to reread the latest received answer.
+diff --git a/esp32/components/muse/boards/board_waveshare_s3_206.c b/esp32/components/muse/boards/board_waveshare_s3_206.c
+index 5cefcce..294c2e1 100644
+--- a/esp32/components/muse/boards/board_waveshare_s3_206.c
++++ b/esp32/components/muse/boards/board_waveshare_s3_206.c
+@@ -238,6 +238,7 @@ static const muse_board_t s_board = {
+     .width = BSP_LCD_H_RES,
+     .height = BSP_LCD_V_RES,
+     .round = false,
++    .corner_px = 56,   /* visible corner radius of the AMOLED (local patch) */
+     .touch = true,
+     .diagonal_in = 2.06f,
+     .talk_button = "boot",
+diff --git a/esp32/components/muse/muse_avatar_motion.c b/esp32/components/muse/muse_avatar_motion.c
+index 531b5a7..3b5cef0 100644
+--- a/esp32/components/muse/muse_avatar_motion.c
++++ b/esp32/components/muse/muse_avatar_motion.c
+@@ -16,6 +16,7 @@
+ #include "muse_voice.h"
+ #include "esp_heap_caps.h"
+ #include "esp_timer.h"
++#include "esp_random.h"
+ #include "freertos/FreeRTOS.h"
+ #include "freertos/task.h"
+ #include "freertos/timers.h"
+@@ -38,6 +39,9 @@ static unsigned s_epoch=1;
+ static frame_t *s_frame;
+ static atomic_bool s_enabled=true,s_running,s_failed,s_installing;
+ static atomic_int s_want=-1;
++/* local: random idle: while idle, play idle or working, picked at random at each loop end. */
++static atomic_bool s_idle_random;
++static int resolve_want(int pick) {int w=atomic_load(&s_want);return w==MUSE_CLIP_IDLE && atomic_load(&s_idle_random)?pick:w;}
+ static atomic_uint s_preview;
+ static atomic_int_fast64_t s_preview_until;
+ static atomic_int_fast64_t s_last_ui;
+@@ -135,7 +139,10 @@ static uint8_t *load_pack(const uint8_t source[32],const uint8_t binding[32],mus
+         heap_caps_malloc(size,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT):NULL;
+     ok=data && fread(data,1,size,f)==size && !ferror(f);
+     fclose(f);
+-    if(ok) ok=muse_avatar_pack_parse(data,size,source,p);
++    /* local: a fixed pack. Keep the pack across daily avatar changes:
++     * check it against its own source; lengths, CRCs and the VM binding still apply. */
++    (void)source;
++    if(ok) ok=muse_avatar_pack_parse(data,size,data+28,p);
+     if(!ok) {heap_caps_free(data);return NULL;}
+     return data;
+ #endif
+@@ -162,6 +169,7 @@ static void run(void *arg) {
+     muse_vdec_t *dec=NULL;int clip=-1;uint32_t cursor=0,frame=0;
+     int64_t due=0,paused_since=0;
+     bool idle_stop=false;
++    int pick=MUSE_CLIP_IDLE;
+     for(;;) {
+         unsigned wanted_epoch;bool bound=keys(source,binding,&wanted_epoch);
+         if(!bound || !atomic_load(&s_enabled) || muse_avatar_source()!=MUSE_AVATAR_PERSONAL) break;
+@@ -172,7 +180,7 @@ static void run(void *arg) {
+             if(!bytes) {atomic_store(&s_failed,true);break;}
+             atomic_store(&s_coverage,pack.coverage);atomic_store(&s_loaded,(unsigned)pack.size);
+         }
+-        int want=atomic_load(&s_want);
++        int want=resolve_want(pick);
+         int64_t now=esp_timer_get_time();
+         muse_mode_t mode=muse_state_mode(NULL);
+         bool paused=muse_state_asleep() || now-atomic_load(&s_last_ui)>200000 || want<0 ||
+@@ -201,6 +209,11 @@ static void run(void *arg) {
+         }
+         const uint8_t *data;uint32_t size;
+         if(frame==pack.clip[clip].frames) {
++            if(atomic_load(&s_idle_random) && resolve_want(pick)==clip &&
++               (clip==MUSE_CLIP_IDLE || clip==MUSE_CLIP_WORKING)) {
++                pick=(esp_random()&1)?MUSE_CLIP_WORKING:MUSE_CLIP_IDLE;
++                muse_vdec_close(dec);dec=NULL;continue;
++            }
+             /* No prediction across loop boundaries; every clip starts with an IDR. */
+             if(!pack.clip[clip].loop) {atomic_store(&s_want,MUSE_CLIP_IDLE);continue;}
+             muse_vdec_close(dec);dec=NULL;continue;
+@@ -228,9 +241,9 @@ static void run(void *arg) {
+         /* Keep the source timeline. The next iteration can decode an overdue
+          * reference without converting it, rather than stretching the clip. */
+         if(esp_timer_get_time()>due)atomic_fetch_add(&s_late,1);
+-        while(esp_timer_get_time()<due && current(epoch) && atomic_load(&s_want)==clip)
++        while(esp_timer_get_time()<due && current(epoch) && resolve_want(pick)==clip)
+             vTaskDelay(pdMS_TO_TICKS(2));
+-        if(current(epoch) && atomic_load(&s_want)==clip) {publish(f);atomic_fetch_add(&s_frames,1);}
++        if(current(epoch) && resolve_want(pick)==clip) {publish(f);atomic_fetch_add(&s_frames,1);}
+         else release_frame(&f->view);
+         due+=1000000/pack.fps;
+         atomic_store(&s_allocated,(unsigned)pack.size+(unsigned)pack.width*pack.height*2);
+@@ -253,7 +266,9 @@ void muse_avatar_motion_tick(const muse_pose_t *pose) {
+     unsigned coverage=atomic_load(&s_coverage);
+     int clip=pose->mode==MUSE_MODE_BOOT && (coverage&(1u<<MUSE_CLIP_WAKING))?MUSE_CLIP_WAKING:
+         pose->mode==MUSE_MODE_THINKING && pose->working>0 && (coverage&(1u<<MUSE_CLIP_WORKING))?MUSE_CLIP_WORKING:MUSE_CLIP_IDLE;
+-    if(pose->mode==MUSE_MODE_IDLE && pose->happy<=0.01f && esp_timer_get_time()<atomic_load(&s_preview_until)) clip=(int)atomic_load(&s_preview);
++    bool previewing=pose->mode==MUSE_MODE_IDLE && pose->happy<=0.01f && esp_timer_get_time()<atomic_load(&s_preview_until);
++    if(previewing) clip=(int)atomic_load(&s_preview);
++    atomic_store(&s_idle_random,!previewing && pose->mode==MUSE_MODE_IDLE && clip==MUSE_CLIP_IDLE && (coverage&(1u<<MUSE_CLIP_WORKING)));
+     atomic_store(&s_want,clip);atomic_store(&s_last_ui,esp_timer_get_time());
+     if(pose->mode==MUSE_MODE_LISTENING || pose->mode==MUSE_MODE_SPEAKING || pose->mode==MUSE_MODE_OFF || atomic_load(&s_installing))return;
+     portENTER_CRITICAL(&s_guard);bool bound=s_bound;portEXIT_CRITICAL(&s_guard);
+@@ -319,7 +334,8 @@ bool muse_avatar_motion_install_commit(void) {
+     muse_avatar_pack_t pack;
+     bool complete=s_upload && s_upload_offset==s_upload_size;
+     bool context=current(s_upload_epoch),voice=voice_busy();
+-    bool ok=complete && context && !voice && muse_avatar_pack_parse(s_upload,s_upload_size,s_upload_source,&pack);
++    /* local: keep the installed pack: check the pack against its own source, as load_pack does. */
++    bool ok=complete && context && !voice && muse_avatar_pack_parse(s_upload,s_upload_size,s_upload+28,&pack);
+     const char *reason=!complete?"incomplete":!context?"context_changed":voice?"voice_busy":"invalid_pack";
+     FILE *f=NULL;
+     if(ok) {reason="open_failed";mkdir("/files/.muse-avatar-v1",0700);f=fopen(PACK_TMP,"wb");ok=f!=NULL;}
+diff --git a/esp32/components/muse/muse_chat_session.cpp b/esp32/components/muse/muse_chat_session.cpp
+index 0fc128a..f0a5b39 100644
+--- a/esp32/components/muse/muse_chat_session.cpp
++++ b/esp32/components/muse/muse_chat_session.cpp
+@@ -125,7 +125,7 @@ static const char *TAG = "muse_chat_session";
+ #define IN_BYTES (MIC_RATE * 2 * 2)        /* 2 s of mic backlog while connecting */
+ #define OUT_BYTES (MIC_RATE * 2 * 1)       /* 1 s of decoded reply */
+ #else
+-#define MP3_BUF (512 * 1024)
++#define MP3_BUF (128 * 1024)   /* local: was 512 KB; Muse doesn't speak gadget replies */
+ #define IN_BYTES (MIC_RATE * 2 * 8)        /* 8 s of mic backlog while connecting */
+ #define OUT_BYTES (MIC_RATE * 2 * 2)       /* 2 s of decoded reply */
+ #endif
+diff --git a/esp32/components/muse/muse_latest_reply.c b/esp32/components/muse/muse_latest_reply.c
+index 411f827..79382e6 100644
+--- a/esp32/components/muse/muse_latest_reply.c
++++ b/esp32/components/muse/muse_latest_reply.c
+@@ -28,6 +28,8 @@
+ #include "muse_review.h"
+ #include "muse_text.h"
+ #include "muse_ui.h"
++#include "muse_sd_history.h"   /* local patch */
++#include <stdio.h>
+ 
+ static lv_obj_t *s_tile, *s_scroll, *s_label, *s_new, *s_previous_label;
+ static char *s_display, *s_previous_display;
+@@ -36,6 +38,10 @@ static bool s_visible;
+ static uint32_t s_revision;
+ static uint32_t s_epoch;   /* the account the copy shown is from (muse_review_snapshot_t.epoch) */
+ static muse_latest_reply_font_t s_font_for;
++/* sd_history (local patch): 0 = the live reply, else the card's file number shown */
++static int s_hist;
++static lv_obj_t *s_prev, *s_next, *s_pos;
++static void update_pos(void);
+ #if LV_USE_SNAPSHOT
+ static atomic_int s_bench_action;
+ bool muse_latest_reply_bench(const char *command)
+@@ -73,6 +79,7 @@ static void layout_reply(void)
+ 
+ static void load_reply(void)
+ {
++    s_hist = 0;
+     if (!s_display) {
+         s_display = heap_caps_malloc(MUSE_REVIEW_CAP, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+         if (!s_display) {
+@@ -99,6 +106,66 @@ static void load_reply(void)
+     }
+     lv_obj_add_flag(s_new, LV_OBJ_FLAG_HIDDEN);
+     layout_reply();
++    update_pos();
++}
++
++static void update_pos(void)
++{
++    if (!s_pos) return;
++    int count = muse_sd_history_count();
++    int live = muse_sd_history_live();
++    if (s_hist) lv_label_set_text_fmt(s_pos, "%d/%d", s_hist, count);
++    else if (live) lv_label_set_text_fmt(s_pos, "%d/%d", live, count);
++    else lv_label_set_text_fmt(s_pos, count ? "-/%d" : "SD -", count);
++}
++
++static void show_history(int n)
++{
++    if (s_transition) return;
++    if (!s_display) s_display = heap_caps_malloc(MUSE_REVIEW_CAP, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
++    if (!s_display) return;
++    if (!muse_sd_history_read(n, s_display, MUSE_REVIEW_CAP)) return;   /* keep what is shown */
++    prepare_display(s_display, false);
++    s_hist = n;
++    lv_obj_set_style_text_font(s_label, s_font_for(s_display), 0);
++    lv_label_set_text_static(s_label, s_display);
++    lv_obj_add_flag(s_new, LV_OBJ_FLAG_HIDDEN);
++    layout_reply();
++    update_pos();
++}
++
++static void prev_cb(lv_event_t *event)
++{
++    (void)event;
++    int live = muse_sd_history_live();
++    int n = s_hist ? s_hist - 1 : (live ? live - 1 : muse_sd_history_count());
++    if (n >= 1) show_history(n);
++}
++
++static void next_cb(lv_event_t *event)
++{
++    (void)event;
++    if (!s_hist || s_transition) return;
++    int n = s_hist + 1;
++    int live = muse_sd_history_live();
++    if (n > muse_sd_history_count() || (live && n == live)) { load_reply(); return; }   /* back to the live reply */
++    show_history(n);
++}
++
++static lv_obj_t *nav_button(lv_obj_t *parent, const char *symbol, int x, lv_event_cb_t cb)
++{
++    lv_obj_t *b = lv_button_create(parent);
++    lv_obj_set_size(b, 64, 40);
++    lv_obj_align(b, LV_ALIGN_TOP_MID, x, 424);
++    muse_theme_set_style_bg_color(b, lv_color_hex(0x3a3452), 0);
++    lv_obj_set_style_radius(b, 20, 0);
++    lv_obj_set_style_shadow_width(b, 0, 0);
++    lv_obj_t *l = lv_label_create(b);
++    lv_label_set_text(l, symbol);
++    lv_obj_set_style_text_font(l, &lv_font_montserrat_20, 0);
++    lv_obj_center(l);
++    lv_obj_add_event_cb(b, cb, LV_EVENT_CLICKED, NULL);
++    return b;
+ }
+ 
+ static void scroll_reply(void *object, int32_t value)
+@@ -122,6 +189,7 @@ static void new_reply_cb(lv_event_t *event)
+ {
+     (void)event;
+     if (s_transition) return;
++    if (s_hist) { load_reply(); return; }   /* sd_history */
+     char *incoming = heap_caps_malloc(MUSE_REVIEW_CAP, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+     if (!incoming) {
+         ESP_LOGW("latest_reply", "new reply snapshot allocation failed");
+@@ -221,6 +289,16 @@ void muse_latest_reply_build(lv_obj_t *tileview, muse_latest_reply_font_t font_f
+     lv_obj_align(arrow, LV_ALIGN_CENTER, 76, 0);
+     lv_obj_add_event_cb(s_new, new_reply_cb, LV_EVENT_CLICKED, NULL);
+     lv_obj_add_flag(s_new, LV_OBJ_FLAG_HIDDEN);
++
++    /* sd_history (local patch) */
++    muse_sd_history_start();
++    s_prev = nav_button(s_tile, LV_SYMBOL_LEFT, -100, prev_cb);
++    s_next = nav_button(s_tile, LV_SYMBOL_RIGHT, 100, next_cb);
++    s_pos = lv_label_create(s_tile);
++    lv_obj_set_style_text_font(s_pos, &lv_font_unscii_16, 0);
++    muse_theme_set_style_text_color(s_pos, lv_color_hex(0x8b84a8), 0);
++    lv_obj_align(s_pos, LV_ALIGN_TOP_MID, 0, 436);
++    lv_label_set_text(s_pos, "");
+ }
+ 
+ lv_obj_t *muse_latest_reply_tile(void) { return s_tile; }
+@@ -264,6 +342,7 @@ void muse_latest_reply_tick(void)
+     }
+ #endif
+     if (!s_visible || s_transition) return;
++    if (s_hist) { lv_obj_add_flag(s_new, LV_OBJ_FLAG_HIDDEN); return; }   /* sd_history: reading the card */
+     muse_review_snapshot_t snapshot;
+     muse_review_snapshot(NULL, 0, &snapshot);
+     if (snapshot.epoch != s_epoch) {
+diff --git a/esp32/components/muse/muse_review.c b/esp32/components/muse/muse_review.c
+index 702b8ec..e229d88 100644
+--- a/esp32/components/muse/muse_review.c
++++ b/esp32/components/muse/muse_review.c
+@@ -15,6 +15,9 @@
+  */
+ 
+ #include "muse_review.h"
++#if CONFIG_MUSE_LATEST_REPLY
++#include "muse_sd_history.h"   /* local patch */
++#endif
+ 
+ #include <string.h>
+ #ifdef ESP_PLATFORM
+@@ -59,6 +62,7 @@ void muse_review_store(uint32_t turn, const char *text)
+ void muse_review_store_complete(uint32_t turn, const char *text, bool shortened)
+ {
+     if (!s_lock || !text || !text[0]) return;
++    bool note = false, note_fresh = false;   /* sd_history: local patch */
+     xSemaphoreTake(s_lock, portMAX_DELAY);
+     if ((int32_t)(turn - s_first_turn) < 0) {   /* a turn handed out before the account changed: never stored */
+         xSemaphoreGive(s_lock);
+@@ -73,6 +77,8 @@ void muse_review_store_complete(uint32_t turn, const char *text, bool shortened)
+         s_content_version++;
+         bool fresh = !s_have_turn || turn != s_turn;
+         s_version++;
++        note = true;
++        note_fresh = fresh;
+         if (fresh) {
+             s_text[0] = '\0';
+             s_shortened = false;
+@@ -101,6 +107,11 @@ void muse_review_store_complete(uint32_t turn, const char *text, bool shortened)
+         }
+     }
+     xSemaphoreGive(s_lock);
++#if CONFIG_MUSE_LATEST_REPLY
++    if (note) muse_sd_history_note(note_fresh);
++#else
++    (void)note; (void)note_fresh;
++#endif
+ }
+ 
+ void muse_review_forget(void)
+diff --git a/esp32/components/muse/muse_ui.c b/esp32/components/muse/muse_ui.c
+index 9d12dea..7a20e83 100644
+--- a/esp32/components/muse/muse_ui.c
++++ b/esp32/components/muse/muse_ui.c
+@@ -543,6 +543,9 @@ static bool s_full_reply;
+ static bool s_caption_shown;
+ #endif
+ static lv_obj_t *s_state_lbl;
++#if CONFIG_MUSE_BOARD_WAVESHARE_S3_206
++static lv_obj_t *s_clock_lbl;   /* local: clock line */
++#endif
+ static lv_obj_t *s_name_lbl;    /* this gadget's own name, to tell it from the next one */
+ static lv_obj_t *s_power_lbl;
+ static lv_obj_t *s_caption_lbl;
+@@ -1413,10 +1416,30 @@ static void set_answer(int which)
+ }
+ 
+ /* Whether a reply `w` px wide fits across the screen `y` px from the centre. */
++/* Local patch: how far below the centre a point x px from the centre line may
++ * sit and stay inside a rectangular panel's rounded corners, m px in. */
++static int corner_room(int x, int m)
++{
++    int R = muse_board->corner_px;
++    int hw = s_w / 2, hh = s_h / 2;
++    if (R <= 0) {
++        return hh - m;
++    }
++    int r = R - m;
++    int dx = x - (hw - R);
++    if (dx <= 0) {
++        return hh - m;
++    }
++    if (dx >= r) {
++        return 0;
++    }
++    return hh - R + (int)sqrtf((float)(r * r - dx * dx));
++}
++
+ static bool fits_across(int w, int y, int ring_in)
+ {
+     if (!muse_board->round) {
+-        return w <= s_w - 16;
++        return w <= s_w - 16 && y <= corner_room(w / 2, 8);
+     }
+     int r = ring_in - 6;
+     return w * w / 4 + y * y <= r * r;
+@@ -1426,6 +1449,10 @@ static bool fits_across(int w, int y, int ring_in)
+ static int reply_bottom(int w, int ring_in)
+ {
+     int bottom = s_h / 2 - 28;
++    if (!muse_board->round) {
++        int c = corner_room(w / 2, 8);
++        bottom = c < bottom ? c : bottom;
++    }
+     if (muse_board->round) {
+         int r = ring_in - 6;
+         int chord = w / 2 < r ? (int)sqrtf((float)(r * r - w * w / 4)) : 0;
+@@ -2137,6 +2164,14 @@ static void build_screen(void)
+     /* Same rule as the state label: a square 128 px screen centres Muse over
+      * these rows, so there's nowhere to put this without covering the face. */
+     lv_obj_set_flag(s_name_lbl, LV_OBJ_FLAG_HIDDEN, s_small && !s_tall && s_h < 200);
++#if CONFIG_MUSE_BOARD_WAVESHARE_S3_206
++    if (!s_small && !s_home) {   /* local: clock line */
++        s_clock_lbl = make_label(face, caption_font(), COLOR_DIM);
++        lv_label_set_text(s_clock_lbl, "");
++        lv_obj_align(s_clock_lbl, LV_ALIGN_TOP_MID, 0, 2 + s_dy - 6);
++        lv_obj_add_flag(s_clock_lbl, LV_OBJ_FLAG_HIDDEN);
++    }
++#endif
+     if (s_home) {
+         /* The home's date / state line says these (muse_home.c). */
+         lv_obj_add_flag(s_state_lbl, LV_OBJ_FLAG_HIDDEN);
+@@ -3114,6 +3149,48 @@ static void update_card_wake(void)
+ #endif
+ }
+ 
++/* local: clock line */
++#if CONFIG_MUSE_BOARD_WAVESHARE_S3_206
++#include <time.h>
++#include "muse_clock.h"
++#include "esp_netif_sntp.h"
++static void update_clock_line(void)
++{
++    if (!s_clock_lbl) return;
++#if !CONFIG_HOMEHUB_DEVICE_KEY_AUTH
++    {   /* local: clock SNTP */
++        static bool sntp_started;
++        if (!sntp_started) {
++            muse_wifi_status_t ws;
++            muse_wifi_status(&ws);
++            if (ws.state == MUSE_WIFI_CONNECTED) {
++                esp_sntp_config_t c = ESP_NETIF_SNTP_DEFAULT_CONFIG(CONFIG_HOMEHUB_SNTP_SERVER);
++                c.wait_for_sync = false;
++                sntp_started = esp_netif_sntp_init(&c) == ESP_OK;
++            }
++        }
++    }
++#endif
++    bool hide = !s_state_lbl || lv_obj_has_flag(s_state_lbl, LV_OBJ_FLAG_HIDDEN);
++    time_t now = time(NULL);
++    if (!hide && now > 1700000000) {
++        int64_t ms; int16_t off; uint8_t fl;
++        muse_clock_get(&ms, &off, &fl);
++        if (off == 0) off = 9 * 60;   /* Japan unless the phone said otherwise */
++        time_t t = now + (time_t)off * 60;
++        struct tm tm;
++        gmtime_r(&t, &tm);
++        static const char *const wd[] = {"日", "月", "火", "水", "木", "金", "土"};
++        char buf[40];
++        snprintf(buf, sizeof(buf), "%d/%d(%s) %02d:%02d", tm.tm_mon + 1, tm.tm_mday, wd[tm.tm_wday % 7], tm.tm_hour, tm.tm_min);
++        if (strcmp(buf, lv_label_get_text(s_clock_lbl)) != 0) lv_label_set_text(s_clock_lbl, buf);
++    } else {
++        hide = true;
++    }
++    lv_obj_set_flag(s_clock_lbl, LV_OBJ_FLAG_HIDDEN, hide);
++}
++#endif
++
+ static void update_chrome(float now)
+ {
+     muse_options_ui_tick(face_shown() && !muse_voice_in_call() && !s_image_dsc.data &&
+@@ -3123,6 +3200,9 @@ static void update_chrome(float now)
+         return;
+     }
+     s_next_settings_tick = now + SETTINGS_TICK_S;
++#if CONFIG_MUSE_BOARD_WAVESHARE_S3_206
++    update_clock_line();   /* local: clock line */
++#endif
+ 
+     if (s_tv) {
+         lv_obj_t *active = lv_tileview_get_tile_active(s_tv);
+diff --git a/esp32/main/avatar_sync.c b/esp32/main/avatar_sync.c
+index 2b474b5..5a7ef0d 100644
+--- a/esp32/main/avatar_sync.c
++++ b/esp32/main/avatar_sync.c
+@@ -40,6 +40,7 @@
+ #include "image_fetch.h"
+ #include "noise_tunnel_internal.h"
+ #include "esp_timer.h"
++#include "esp_system.h"
+ #include "esp_random.h"
+ #include "esp_log.h"
+ #include "mbedtls/md.h"
+@@ -283,6 +284,7 @@ static void probe_task(void *arg) {
+     vTaskDeleteWithCaps(NULL);
+ }
+ 
++static void local_still_console(bool drop_newer);   /* local: a fixed still */
+ bool avatar_sync_console(const char *line) {
+ #if CONFIG_MUSE_PIXEL_AVATAR
+     if(muse_pixel_avatar_console(line))return true;
+@@ -290,6 +292,10 @@ bool avatar_sync_console(const char *line) {
+ #if CONFIG_MUSE_AVATAR_ANIMATIONS
+     if (avatar_motion_console(line)) return true;
+ #endif
++    /* local: a fixed still */
++    if (!strcmp(line, "avatar.still") || !strcmp(line, "avatar.still.older")) {
++        local_still_console(!strcmp(line, "avatar.still.older")); return true;
++    }
+     if (!strcmp(line, "avatar")) {
+         const muse_avatar_image_t *image = muse_avatar_acquire();
+ #if CONFIG_MUSE_AVATAR_WHITE_MATTE
+@@ -528,9 +534,7 @@ static bool binding(uint8_t out[32]) {
+     return ok;
+ }
+ static void cache_clear(void) {
+-#if CONFIG_MUSE_AVATAR_ANIMATIONS
+-    muse_avatar_motion_clear();
+-#endif
++    /* local: keep the installed pack: the motion pack stays; only the stills go. */
+     muse_avatar_files_mount();
+     remove(CACHE_A); remove(CACHE_B);
+     remove(CACHE_META); remove(CACHE_META_TMP);
+@@ -564,6 +568,27 @@ static int cache_loadable(avatar_cache_header_t *h, uint16_t **pixels, uint32_t
+     }
+     return -1;
+ }
++/* local: a fixed still: `avatar.still` lists the two saved slots; `avatar.still.older` drops the newer one
++ * (only when both read whole) and restarts, so the boot loads the older still. */
++static void local_still_console(bool drop_newer) {
++    const char *path[2] = {CACHE_A, CACHE_B};
++    bool valid[2] = {false, false}; uint32_t seq[2] = {0, 0};
++    if (!muse_avatar_files_mount()) { printf("@avatar_still no_files\n"); fflush(stdout); return; }
++    for (int i = 0; i < 2; i++) {
++        avatar_cache_header_t h;
++        valid[i] = avatar_cache_read(path[i], s_binding, &h, NULL, 0);
++        if (valid[i]) seq[i] = h.sequence;
++    }
++    printf("@avatar_still {\"a\":%s,\"a_seq\":%u,\"b\":%s,\"b_seq\":%u,\"shown_slot\":%d}\n",
++           valid[0] ? "true" : "false", (unsigned)seq[0], valid[1] ? "true" : "false", (unsigned)seq[1], s_cache_slot);
++    if (!drop_newer) { fflush(stdout); return; }
++    if (!valid[0] || !valid[1]) { printf("@avatar_still no_older\n"); fflush(stdout); return; }
++    int newer = (int32_t)(seq[0] - seq[1]) > 0 ? 0 : 1;
++    bool gone = remove(path[newer]) == 0;
++    remove(CACHE_META);
++    printf("@avatar_still %s\n", gone ? "older_ok" : "remove_failed"); fflush(stdout);
++    if (gone) { vTaskDelay(pdMS_TO_TICKS(300)); esp_restart(); }
++}
+ static bool cache_load(void) {
+     uint32_t content_epoch = atomic_load(&s_content_epoch);
+ #if CONFIG_MUSE_PIXEL_AVATAR
+@@ -705,6 +730,8 @@ static bool sync_once(unsigned generation, bool *pending, unsigned *retry_after)
+      * not prove that the person chose the built-in character. */
+     if (available == 0) return false;
+     if (available != 1) return false;
++    /* local: a fixed still: keep the still once one is shown; never fetch a newer one. */
++    if (s_image) { atomic_store(&s_status, "Fixed (local)"); return true; }
+     atomic_store(&s_path_id, avatar_cache_crc(identity.path, strlen(identity.path)));
+     atomic_store(&s_revision_id, avatar_cache_crc(identity.revision, strlen(identity.revision)));
+     bool current = s_image && identity.revision[0] && !strcmp(identity.path, s_identity.path) &&
