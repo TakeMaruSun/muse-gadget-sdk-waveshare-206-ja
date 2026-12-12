@@ -1,7 +1,7 @@
 # muse-gadget-sdk-waveshare-206-ja
 
 > **Zenn の記事のための置き場です。メンテナンスはしません。Issue と Pull Request には対応しません。**
-> This repository only accompanies a Zenn article. It is not maintained; issues and pull requests will not be handled.
+> This repository only accompanies a Zenn article. It is not maintained; issues and pull requests will not be handled. English: [README.en.md](README.en.md)
 
 自作スマートウォッチ（Waveshare ESP32-S3-Touch-AMOLED-2.06）で Muse Gadget SDK を動かすために加えた変更の一式です。
 SDK 全体ではなく、元の SDK に当てる差分と、足すファイル・道具だけを置いています。
@@ -142,6 +142,58 @@ python -X utf8 ..\muse-gadget-sdk-waveshare-206-ja\tools\install_pack.py COM4 pa
 - 作者は、書き出しを 2 つのフォルダに分けて流しました（`idle working` と `making_something`）。水晶玉を待機にしたパックは、そのあと `manifest.json` を写して作りました。上のコマンドの並びは、それを 1 本にまとめたものです。この並びのまま通しで流したことはありません。
 
 > **SDK の照合を 2 つゆるめています。** ①入れた動画のパックを、いまのアバターの source と照らさず、パック自身の source で確かめます（アバターが替わっても、入れた動画を使い続けるため。長さ・CRC・ペアの VM との照合は残しています）。②キャラの静止画は、一度表示できたら Muse から取り直しません。そのまま使う前に、この 2 点を承知してください。
+
+## アバターの詳細版（Muse の自分のアバターを腕時計に出す）について
+
+既定のキャラの代わりに、Muse の自分のアバターを腕時計に出したい人のためのメモです。SDK の資料（`esp32/docs/avatar-sources.md`・`avatar-validation-s3-206.md`・Kconfig の説明）か、作者の腕時計で測った値だけを書いています。
+
+**アバターの取り元は 2 つあります。**
+
+- **Built-in**（既定）：ファームが自分で描くドット絵のキャラ。
+- **My Muse**（試験的）：ペアの Muse の、自分のアバター。設定は `CONFIG_MUSE_AVATAR_SYNC`。腕時計が Wi-Fi でアバターの静止画を取ってきます（512px の WebP の写しを頼み、466px に描く）。PSRAM が要ります。ビルドのときに libwebp v1.6.0 を取ってきます（SHA-256 で固定）。腕時計の Settings で切り替えられ、再起動は要りません。
+
+**動画は別の設定です。** `CONFIG_MUSE_AVATAR_ANIMATIONS`（試験的・既定はオフ・`CONFIG_MUSE_AVATAR_SYNC` が前提・ESP32-S3 / S31 / P4）。腕時計は、動画を自分では取ってきません。
+
+1. PC が、**腕時計を通して USB で**、アバターの MP4 の動画を書き出す（`avatar_clips.py export`）。
+2. PC が、H.264 の「パック」に変換する（`avatar_clips.py convert`、ここでは `pack_black.py`）。
+3. PC が、USB でパックを腕時計に入れる（`avatar_clips.py install`、ここでは `install_pack.py`）。
+
+SDK の上限は、240px まで・6 本まで・1 本 240 コマまで・パック全体で 1MiB までです。腕時計が再生するのは `idle`・`waking`（起動時）・`working`（会話中）だけです。スマホ側にあるほかの動画（水晶玉の `making_something` など）は、8 章のようにこの名前で入れたときだけ再生されます。動画を繰り返すだけで、顔や口の仕組みはありません（口の動きは合いません）。
+
+**使った設定**（`tools/sdkconfig.muse-cjk`）：
+
+```
+CONFIG_MUSE_CJK_FONT=y
+CONFIG_MUSE_LATEST_REPLY=y
+CONFIG_MUSE_AVATAR_SYNC=y
+# CONFIG_MUSE_AVATAR_WHITE_MATTE is not set
+CONFIG_MUSE_AVATAR_ANIMATIONS=y
+CONFIG_LV_USE_SNAPSHOT=y
+```
+
+**この基板で難しいのはメモリです。** PSRAM は 8MB で、アプリ自体も PSRAM から動きます（コードと定数で約 2.87MB）。測った値（heartbeat のログの `psram=`）：
+
+| 状態 | PSRAM の空き |
+|---|---:|
+| 日本語フォントは全部＋読み返し画面・アバターの機能なし | 1,963KB |
+| 日本語だけのフォント・アバターの機能なし | 2,885KB |
+| ＋静止画（`AVATAR_SYNC`）と白抜き | 2,731KB |
+| ＋動画（`AVATAR_ANIMATIONS`）・240px・16fps のパックを入れた | 1,456KB |
+| 白抜きを切り＋音声バッファ 128KB・192px・12fps の動画を再生中 | 1,964KB |
+
+（どれも Wi-Fi と Muse につながった状態の値。最後の行は動画の再生中なので、解読に使う分がすでに引かれています。）
+
+- SDK は、再生を始める（始め直す）たびに、PSRAM が **1MB＋768KB** 以上空いているかを確かめます。足りないと、黙って止まります。空き 1,456KB では、動画は 1 回の会話のあとに止まりました。
+- 原因は `CONFIG_MUSE_AVATAR_WHITE_MATTE` でした。静止画の白い背景を抜いた写しを持ち続けます（SDK の資料で約 1.09MB）。切ったら、会話のあとも動画が動き出しました。
+- 白抜きを切ると、動画の白い背景が四角く見えます。`tools/blackbg.py` で、パックにする前に PC で黒にします。
+- ほかに 2 つ削りました。日本語だけのフォント（PSRAM の空きが約 0.9MB 増えた。アバターより前に済ませた）と、音声の受け取りバッファ 512KB → 128KB（`muse_chat_session.cpp`。Muse はガジェットへの返事を文字で送る）です。
+- 解読の速さ：240px・16fps では 1 コマに約 40〜100ms かかり、コマが飛びました。なめらかさのため 192px・12fps にしました（192px での時間は記録していません）。
+
+**アバターの日替わり。** Muse のアバターは毎日替わります。SDK はパックを作ったときの静止画に結びつけるので、翌日には入れたパックが古い扱いになり、新しい静止画に戻ります。差分ではこれをゆるめています。パックはパック自身の source で確かめ、静止画は一度出たら取り直しません（8 章の注記）。この変更が無いと、毎日、書き出し・変換・入れ直しが要ります。
+
+**作者が進めた順：** Built-in のキャラはそのまま動いた → `CONFIG_MUSE_AVATAR_SYNC`（＋白抜き）：静止画が出た → `CONFIG_MUSE_AVATAR_ANIMATIONS` と 240px の動画：1 回で止まった → 白抜きを切った：動き続けた（白い四角が出た）→ `blackbg.py` → 音声バッファ 512KB → 128KB → 192px・12fps → 日替わりでもパックと静止画を残す。
+
+ほかの基板では数字が変わります。手順ごとに、heartbeat のログの `psram=` で空きを確かめてください。
 
 ## 9. 元に戻す
 
